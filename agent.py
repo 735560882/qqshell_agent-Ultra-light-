@@ -1,13 +1,10 @@
 import asyncio
 import botpy
-import hmac
-import math
 import os
 import re
 import subprocess
 import time
 import json
-import pyotp
 from openai import OpenAI
 from mcd import McdClient, McdError, parse_allowed_tools
 from botpy.message import Message
@@ -20,16 +17,10 @@ APP_ID = os.getenv("APP_ID")
 APP_SECRET = os.getenv("APP_SECRET")
 DS_KEY = os.getenv("DS_KEY")
 ADMIN_OPENID = os.getenv("ADMIN_OPENID")
-ADMIN_TOTP_SECRET = os.getenv("ADMIN_TOTP_SECRET")
 
 # 文件路径基于脚本所在目录，避免依赖启动时的工作目录
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEMORY_FILE = os.path.join(BASE_DIR, "agent_memory.md")
-
-# 认证相关参数
-AUTH_TTL = 30 * 60            # 认证会话有效期（秒）
-AUTH_MAX_FAILS = 5            # 连续失败次数上限
-AUTH_LOCK_SECONDS = 15 * 60   # 达到上限后锁定时长（秒）
 
 # 高危命令确认参数
 CONFIRM_TTL = 120             # 等待确认的有效期（秒）
@@ -39,12 +30,6 @@ MAX_STEPS = 5                 # 单个请求最多执行的命令条数
 CMD_TIMEOUT = 300             # 单条命令超时（秒）
 OUTPUT_LIMIT = 1500           # 回传到 QQ 和大模型的输出最大字符数
 
-# 已认证的会话：{sender_id: 过期时间戳}
-auth_sessions = {}
-# 认证失败记录：{sender_id: {"count": 连续失败次数, "locked_until": 解锁时间戳}}
-auth_fail = {}
-# 每个用户最后一次通过验证的时间窗口，用于阻止验证码重放
-totp_last_step = {}
 # 等待确认的高危命令：{sender_id: {"cmd", "messages", "step", "user_msg", "expires"}}
 pending_cmds = {}
 # 正在处理任务的用户，防止同一用户并发启动多个任务
@@ -53,7 +38,7 @@ busy = set()
 # 需要在回复中脱敏的敏感值
 MCD_TOKEN = os.getenv("MCD_TOKEN")
 MCD_ALLOWED_TOOLS = parse_allowed_tools(os.getenv("MCD_ALLOWED_TOOLS"))
-SECRETS = [s for s in (APP_SECRET, DS_KEY, ADMIN_TOTP_SECRET, MCD_TOKEN) if s]
+SECRETS = [s for s in (APP_SECRET, DS_KEY, MCD_TOKEN) if s]
 
 # 高危命令模式，命中则需要管理员回复 #确认 后才执行
 DANGER_PATTERNS = [
@@ -94,37 +79,6 @@ def clean_command(text):
 
 def is_dangerous(cmd):
     return any(re.search(p, cmd, re.IGNORECASE) for p in DANGER_PATTERNS)
-
-def verify_totp(sender_id, code):
-    """校验 6 位动态码，允许前后各一个时间窗口的误差；同一窗口只能使用一次。"""
-    if not ADMIN_TOTP_SECRET or not re.fullmatch(r"\d{6}", code):
-        return False
-    totp = pyotp.TOTP(ADMIN_TOTP_SECRET)
-    current = int(time.time()) // 30
-    for step in (current - 1, current, current + 1):
-        if step <= totp_last_step.get(sender_id, -1):
-            continue
-        if hmac.compare_digest(totp.at(step * 30), code):
-            totp_last_step[sender_id] = step
-            return True
-    return False
-
-def locked_remaining(sender_id):
-    """返回认证被锁定的剩余秒数，未锁定返回 0。"""
-    rec = auth_fail.get(sender_id)
-    if not rec:
-        return 0
-    return max(0, rec["locked_until"] - time.time())
-
-def record_fail(sender_id):
-    rec = auth_fail.setdefault(sender_id, {"count": 0, "locked_until": 0})
-    rec["count"] += 1
-    if rec["count"] >= AUTH_MAX_FAILS:
-        rec["locked_until"] = time.time() + AUTH_LOCK_SECONDS
-        rec["count"] = 0
-
-def is_authed(sender_id):
-    return time.time() < auth_sessions.get(sender_id, 0)
 
 def run_command(cmd):
     """同步执行 shell 命令，返回 (输出, 错误信息)。在线程中调用，避免阻塞机器人。"""
@@ -338,37 +292,6 @@ class MyAgent(botpy.Client):
             return
 
         state = {"seq": 0}
-
-        # 认证指令：只允许私聊，动态码不进入大模型、不写入记忆或历史
-        if user_msg.startswith("#认证"):
-            if not is_private:
-                await say(message, "⚠️ 请私聊发送认证指令，避免动态码在群里暴露。", state)
-                return
-            remaining = locked_remaining(sender_id)
-            if remaining > 0:
-                await say(message, f"🔒 认证失败次数过多，请 {math.ceil(remaining / 60)} 分钟后再试。", state)
-                return
-            code = user_msg.replace("#认证", "", 1).strip()
-            if verify_totp(sender_id, code):
-                auth_sessions[sender_id] = time.time() + AUTH_TTL
-                auth_fail.pop(sender_id, None)
-                await say(message, "✅ 认证成功，30 分钟内有效。", state)
-            else:
-                record_fail(sender_id)
-                await say(message, "❌ 动态码错误或已过期，请重试。", state)
-            return
-
-        # 退出认证：立即注销，并清除待确认的命令
-        if user_msg == "#退出":
-            auth_sessions.pop(sender_id, None)
-            pending_cmds.pop(sender_id, None)
-            await say(message, "👋 已退出认证。", state)
-            return
-
-        # 所有其他指令都必须先通过认证
-        if not is_authed(sender_id):
-            await say(message, "🔒 未认证。请私聊发送：#认证 <6位动态码>", state)
-            return
 
         if sender_id in busy:
             await say(message, "⏳ 上一个任务还在执行中，请等它结束。", state)
